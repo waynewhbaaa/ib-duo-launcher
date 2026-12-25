@@ -11,6 +11,48 @@ internal sealed partial class Desktop
     CancellationTokenSource cancel;
     bool CanCancel => busy && cancel != null;
     int ticks;
+    readonly System.Diagnostics.Stopwatch sessionClock = System.Diagnostics.Stopwatch.StartNew();
+    ICabinet trackedClient;
+    WindowSizer sizing;
+    WindowPreference savedWindow = WindowPreference.Default;
+    WindowPreset selectedWindow = WindowPreset.Original;
+    bool automaticWindow;
+    bool ProfileReady => profile != null && (!Peer || installed);
+    bool CanEditInput => !busy && ProfileReady && client == null && clientState==0 && monitor==null && lmState==0;
+    bool CanApplySize => !busy && ProfileReady && (client==null ? clientState==0 :
+        clientState==2 && trackedClient==client && sizing?.Ready==true);
+#if !PREVIEW
+    static string PreferenceFolder
+    {
+        get
+        {
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            Settings.Assert(Path.IsPathRooted(local), "本机窗口偏好目录不可用。");
+            return Path.Combine(local, "IB-Duo-Launcher");
+        }
+    }
+#endif
+    void SelectWindow(WindowPreference preference)
+    {
+        savedWindow = preference;
+        selectedWindow = preference.Preset;
+        automaticWindow = preference.Automatic;
+    }
+
+    void TrackWindow()
+    {
+        if (trackedClient == client) return;
+        trackedClient = client;
+        sizing = client == null ? null : new WindowSizer(client,
+            (detail,warn)=>ShowStatus(detail,warn ? Amber : Green));
+    }
+
+    void ClientStarted()
+    {
+        // Attaching to an existing game never arms automatic sizing.
+        TrackWindow();
+        sizing?.AfterLaunch(savedWindow,sessionClock.ElapsedMilliseconds);
+    }
 #if PREVIEW
     internal static readonly bool PreviewMode = true;
 #else
@@ -49,10 +91,9 @@ internal sealed partial class Desktop
 #if PEER
         installed = backend.Installed;
         if (installed) saveSpace = backend.Shared;
-        if (!installed && !sourceChosen) { profile = null; resolution = ""; padOption = 0; return; }
+        if (!installed && !sourceChosen) { profile = null; padOption = 0; return; }
 #endif
         profile = backend.LoadSettings();
-        resolution = profile.Resolution;
         padOption = 0;
     }
 
@@ -74,6 +115,8 @@ internal sealed partial class Desktop
 #endif
         }
         catch (Exception e) { Error(e); }
+        try { SelectWindow(WindowPreference.Read(PreferenceFolder, Peer)); }
+        catch (Exception) { ShowStatus("无法读取窗口偏好，本次保留游戏原始大小。", Amber); }
         TickSession();
         pulse.Start();
 #endif
@@ -118,6 +161,8 @@ internal sealed partial class Desktop
             if (client!=null && clientState==0) clientState=1;
             TrackHostEvents(servicePid);
 #endif
+            TrackWindow();
+            if (!busy) sizing?.Observe(clientState==2,sessionClock.ElapsedMilliseconds);
             RefreshView();
         }
         catch (Exception e)
@@ -211,12 +256,35 @@ internal sealed partial class Desktop
 
     void SaveOptions()
     {
-        if (busy) return;
-        var opt = padOption==0 ? (bool?)null : padOption==1;
-        var choice = resolution;
-        Work("正在备份并保存新副本的设置。", (report,token)=>{
-            backend.SaveSettings(choice,opt);
-            return PreviewMode ? "模拟设置只保存在当前窗口。按 F9 重置。" : "设置已保存。下次启动生效，原有键位和 Radmin 配置保留。";
+        if (!CanApplySize) return;
+        var next = new WindowPreference(selectedWindow, automaticWindow);
+        try
+        {
+#if !PREVIEW
+            if (savedWindow.Encode()!=next.Encode()) next.Write(PreferenceFolder,Peer);
+#endif
+            SelectWindow(next);
+            if (client != null)
+            {
+                sizing.Apply(next.Preset,sessionClock.ElapsedMilliseconds);
+                RefreshView();
+                return;
+            }
+        }
+        catch (Exception e) { Error(e); return; }
+        string result = next.Preset==WindowPreset.Original ? "已保留游戏原始窗口大小。" :
+            next.Automatic ? "已保存。下次主动启动客户端，窗口稳定后应用一次。" :
+            "已记住尺寸。到标题画面后，在设置页点「应用到窗口」。";
+        if (!CanEditInput || padOption == 0 || (padOption == 1) == profile.Pad)
+        {
+            if (CanEditInput) padOption=0;
+            ShowStatus(result,Green);
+            return;
+        }
+        bool enablePad = padOption == 1;
+        Work("已记住窗口大小，正在保存输入设置。", (report,token)=>{
+            backend.SaveSettings(null,enablePad);
+            return "输入设置已保存。" + result;
         }, false, ReloadSettings);
     }
 
@@ -224,6 +292,7 @@ internal sealed partial class Desktop
     {
         if (e.CloseReason == CloseReason.WindowsShutDown || e.CloseReason == CloseReason.TaskManagerClosing) return;
         if (PreviewMode) { if (busy) { e.Cancel = true; CancelWork(); } return; }
+        sizing?.CancelAutomatic();
         TickSession();
         if (!busy && client == null && monitor == null && serviceState==0 && lmState==0 && clientState==0) return;
         e.Cancel = true;
@@ -279,7 +348,7 @@ internal sealed partial class Desktop
         Work("正在校验 P1 和资源。只会打开一个客户端。", (report,token)=>{
             next=backend.Launch(report,token);
             return "P1 已启动。到标题画面且 ExactMath 通过后通知主机。";
-        },true,()=>client=next);
+        },true,()=>{ client=next; ClientStarted(); });
     }
 #else
     void HostStep(int n)
@@ -297,7 +366,8 @@ internal sealed partial class Desktop
                            "正在等待 LM 窗口稳定和新的机台心跳。","正在等待 P2 窗口、心跳与 ExactMath。"};
         string[] ready={"卡服已就绪。需要联机时再点临时放行。","已验证本次临时规则。接下来只启动 LM。",
                          "LM 已就绪。请先让朋友开一份 P1，等到标题画面。","P2 已就绪，ExactMath 已确认。两边到标题后再刷卡。"};
-        Work(pending[n], (report,token)=> { backend.Execute(verbs[n]); return ready[n]; });
+        Work(pending[n], (report,token)=> { backend.Execute(verbs[n]); return ready[n]; },
+            false,()=>{ if (n==3) { TickSession(); ClientStarted(); } });
     }
 #endif
 }

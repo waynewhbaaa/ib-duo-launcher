@@ -1,6 +1,7 @@
 // A session owns one already identified child. No global keyboard, mouse or process hooks.
 using System;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Net.NetworkInformation;
@@ -13,6 +14,32 @@ internal sealed class Session : ICabinet
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiInfo info);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongW")] static extern int GetStyle(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd, out Rect client);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect outer);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll", EntryPoint="GetMonitorInfoW")] static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rect
+    {
+        internal int Left, Top, Right, Bottom;
+        internal Rectangle Bounds => Rectangle.FromLTRB(Left,Top,Right,Bottom);
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct MonitorInfo { internal int Size; internal Rect Monitor, Work; internal uint Flags; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct GuiInfo
+    {
+        internal int Size;
+        internal uint Flags;
+        internal IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        internal Rect CaretBounds;
+    }
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int max);
     [DllImport("user32.dll")] static extern bool EnumWindows(WindowProc proc, IntPtr data);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
@@ -73,6 +100,62 @@ internal sealed class Session : ICabinet
         if (!Owned(handle)) return false;
         var b = new StringBuilder(240);
         return GetWindowText(handle, b, b.Capacity) > 0 && title.IsMatch(b.ToString());
+    }
+
+    // Only an already identified, stable, normal P1/P2 window. Never change
+    // the LM, display mode, window style, focus, render settings or z-order.
+    WindowFrame ReadFrame()
+    {
+        const int styleIndex = -16, caption = 0x00c00000;
+        if (tag != "PCB_00" && tag != "PCB_01") return null;
+        if (!armed || !Exact || Exited || Closing || Reaped || firstSeen < 0 ||
+            live.ElapsedMilliseconds - firstSeen < Math.Max(5000, armMs) ||
+            !Matches(window) || !IsWindowVisible(window) || !IsWindowEnabled(window) ||
+            IsIconic(window) || IsZoomed(window) || (GetStyle(window,styleIndex) & caption) != caption)
+            return null;
+        // Do not contend with the user's drag, resize loop or system menu.
+        const uint movingOrMenu = 0x02 | 0x04 | 0x08 | 0x10;
+        uint thread = GetWindowThreadProcessId(window,out uint pid);
+        var gui = new GuiInfo { Size=Marshal.SizeOf(typeof(GuiInfo)) };
+        if (thread==0 || pid!=(uint)Id || !GetGUIThreadInfo(thread,ref gui) || (gui.Flags & movingOrMenu)!=0)
+            return null;
+        IntPtr monitor = MonitorFromWindow(window,0);
+        var info = new MonitorInfo { Size=Marshal.SizeOf(typeof(MonitorInfo)) };
+        if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor,ref info) ||
+            !GetWindowRect(window,out Rect outer) || !GetClientRect(window,out Rect client) ||
+            client.Right <= 0 || client.Bottom <= 0) return null;
+        return new WindowFrame(window,outer.Bounds,info.Work.Bounds,client.Bounds.Size);
+    }
+
+    static IntPtr UsePhysicalPixels()
+    {
+        try { return SetThreadDpiAwarenessContext(new IntPtr(-4)); } // per-monitor aware v2
+        catch (EntryPointNotFoundException) { return IntPtr.Zero; }
+    }
+
+    public WindowFrame Measure()
+    {
+        IntPtr previous = UsePhysicalPixels();
+        if (previous == IntPtr.Zero) return null;
+        try { return ReadFrame(); }
+        finally { SetThreadDpiAwarenessContext(previous); }
+    }
+
+    public bool TryPlace(WindowFrame observed, Rectangle target)
+    {
+        if (observed == null || target.Width <= 0 || target.Height <= 0 || !observed.Work.Contains(target)) return false;
+        IntPtr previous = UsePhysicalPixels();
+        if (previous == IntPtr.Zero) return false;
+        try
+        {
+            const uint noZOrder = 0x0004, noActivate = 0x0010, noOwnerZOrder = 0x0200, asyncPosition = 0x4000;
+            if (!SameProcess() || !observed.Same(ReadFrame()) || !Matches(observed.Handle)) return false;
+            return SetWindowPos(observed.Handle, IntPtr.Zero, target.X, target.Y, target.Width, target.Height,
+                noZOrder | noActivate | noOwnerZOrder | asyncPosition);
+        }
+        catch (System.ComponentModel.Win32Exception) { return false; }
+        catch (InvalidOperationException) { return false; }
+        finally { SetThreadDpiAwarenessContext(previous); }
     }
 
     // Enumerate only top-level windows. No content or titles belonging to any other process are read.

@@ -14,7 +14,6 @@ internal sealed partial class Desktop : Form
     internal readonly Board board;
     readonly Dictionary<string, ActionButton> controls = new Dictionary<string, ActionButton>();
     readonly string[] pageNames = {"联机", "设置", "使用说明"};
-    readonly string[] resolutions = Settings.Choices(Peer);
     readonly Timer pulse = new Timer { Interval = 650 };
     internal int page;
 #if PEER
@@ -24,7 +23,6 @@ internal sealed partial class Desktop : Form
     string peerLine = "本轮已授权，关闭卡服时撤销";
 #endif
     bool autoClose = true;
-    string resolution = "";
     int padOption;
     internal string message = "准备就绪。启动前可先运行离线检查。";
     Color signal = Quiet;
@@ -106,17 +104,24 @@ internal sealed partial class Desktop : Form
 #endif
         Button("check","离线检查", 655,578,116,42,Tone.Soft,Offline);
         Button("stop",Peer ? "关闭 P1" : "结束本轮",781,578,116,42,Tone.Stop,Finish);
-        for (int i=0; i<resolutions.Length; i++)
+        for (int i=0; i<WindowPreset.All.Length; i++)
         {
-            int q=i;
-            Button("res"+i,resolutions[i].ToUpperInvariant(),51+i*127,232,116,38,Tone.Soft,()=>
-                {resolution=resolutions[q];RefreshView();});
+            var choice=WindowPreset.All[i];
+            Button("size"+i,choice.Label,51+(i%4)*128,221+(i/4)*44,119,36,Tone.Soft,()=>
+            {
+                sizing?.CancelAutomatic();
+                selectedWindow=choice;
+                if (choice==WindowPreset.Original) automaticWindow=false;
+                RefreshView();
+            });
         }
+        Button("automatic","自动应用已关",760,419,134,38,Tone.Soft,()=>
+            { sizing?.CancelAutomatic(); automaticWindow=!automaticWindow; RefreshView(); });
         string[] pad={"保留当前设置","键盘 + 手柄","仅键盘"};
         for (int i=0; i<pad.Length; i++)
         {
             int q=i;
-            Button("pad"+i,pad[i],51+i*167,343,156,38,Tone.Soft,()=>{padOption=q;RefreshView();});
+            Button("pad"+i,pad[i],51+i*172,363,162,38,Tone.Soft,()=>{padOption=q;RefreshView();});
         }
         Button("guard","自动清理",424,450,133,40,Tone.Chosen,ToggleCleanup);
         Button("apply","保存设置",756,578,141,42,Tone.Primary,SaveOptions);
@@ -150,7 +155,7 @@ internal sealed partial class Desktop : Form
             UpdateControl("nav"+i,pageNames[i],page==i ? Tone.TabOn : Tone.Tab,true,true);
         bool free = !busy;
         bool home = page==0, edit=page==1;
-        bool editing = free && (Peer ? installed : true) && clientState==0 && lmState==0 && profile!=null;
+        bool selecting = free && ProfileReady && sizing?.Pending!=true;
 #if PEER
         bool chosen = sourceChosen;
         UpdateControl("a0",installed ? "已安装" : "选择程序",chosen ? Tone.Soft : Tone.Primary,home,free && !installed);
@@ -170,12 +175,15 @@ internal sealed partial class Desktop : Form
         UpdateControl("check",null,Tone.Soft,home,free && (!Peer || installed || sourceChosen));
         UpdateControl("stop",null,Tone.Stop,home && !CanCancel,free && (clientState>0 || serviceState>0 || lmState>0 || peerAccess));
         UpdateControl("cancel",null,Tone.Stop,CanCancel,true);
-        for(int n=0;n<resolutions.Length;n++)
-            UpdateControl("res"+n,resolutions[n].ToUpperInvariant(),String.Equals(resolution,resolutions[n],
-                StringComparison.OrdinalIgnoreCase) ? Tone.Chosen : Tone.Soft,edit,editing);
+        for(int n=0;n<WindowPreset.All.Length;n++)
+            UpdateControl("size"+n,WindowPreset.All[n].Label,
+                selectedWindow==WindowPreset.All[n] ? Tone.Chosen : Tone.Soft,edit,selecting);
+        UpdateControl("automatic",automaticWindow ? "自动应用已开" : "自动应用已关",
+            automaticWindow ? Tone.Chosen : Tone.Soft,edit,selecting && selectedWindow!=WindowPreset.Original);
         for(int n=0;n<3;n++)
-            UpdateControl("pad"+n,controls["pad"+n].Text,padOption==n ? Tone.Chosen : Tone.Soft,edit,editing);
-        UpdateControl("apply",null,Tone.Primary,edit && !CanCancel,editing);
+            UpdateControl("pad"+n,controls["pad"+n].Text,padOption==n ? Tone.Chosen : Tone.Soft,edit,CanEditInput);
+        UpdateControl("apply",client==null ? "保存设置" : sizing?.Pending==true ? "正在核对" : "应用到窗口",
+            Tone.Primary,edit && !CanCancel,CanApplySize);
         UpdateControl("guard",autoClose ? "自动清理已开" : "已暂停清理",autoClose ? Tone.Chosen : Tone.Stop,edit,true);
         UpdateControl("home",null,Tone.Primary,page==2 && !CanCancel,true);
         board.Invalidate();
@@ -200,7 +208,8 @@ internal sealed partial class Desktop : Form
         board.TextAt(g,Peer ? "玩家 P1" : "主机 P2",835,18,84,32,14,Accent,true,1);
         string title = page==0 ? (Peer ? "玩家联机" : "主机控制台") : page==1 ? "窗口与输入" : "联机步骤";
         string help = page==0 ? (Peer ? "首次使用时从旧 P1 创建副本，以后直接启动。" : "依次启动，每一步完成后再继续。") :
-            page==1 ? "仅修改本次联机版，下次启动游戏时生效。" : "先开主机，双方都到标题画面后再刷卡。";
+            page==1 ? (Peer ? "只调整本机 P1 窗口，保留游戏渲染设置。" : "只调整 P2 窗口，保留渲染设置和 LM 窗口。") :
+            "先开主机，双方都到标题画面后再刷卡。";
 #if !PEER
         if (page==3) { title="事件日志"; help=JournalTitle(); }
 #endif
@@ -257,7 +266,8 @@ internal sealed partial class Desktop : Form
         Pair(g,"击坠扣减","100% COST",343,White);
         Pair(g,"ExactMath",client?.Exact==true ? "1222 / 1222" : client!=null ? "等待日志" : "启动时验证",
              379,client?.Exact==true ? Green : Muted);
-        Pair(g,"游戏窗口",profile==null ? "沿用原设置" : profile.Resolution+"  ·  窗口化",415,White);
+        Pair(g,sizing?.Frame==null ? "窗口偏好" : "当前窗口",
+            sizing?.Frame==null ? savedWindow.Preset.Label : WindowSizer.Label(sizing.Frame.Client),415,White);
         Pair(g,"操作方式",profile?.InputName ?? "沿用原设置",451,White);
         board.TextAt(g,autoClose ? "退出后自动检查后台残留" : "已暂停窗口退出清理",624,493,270,25,13,
             autoClose ? Quiet : Amber);
@@ -266,24 +276,33 @@ internal sealed partial class Desktop : Form
     void OptionsPanel(Graphics g)
     {
         board.Box(g,28,154,551,381,Card,Edge);
-        board.TextAt(g,"客户端分辨率",51,172,253,29,17,White,true);
-        board.TextAt(g,Peer ? "保留窗口模式和帧率限制" : "LM 保持 720p 窗口",306,172,248,30,13,Muted,false,2);
-        board.TextAt(g,Peer && !installed ? "请先在联机页生成新副本。" :
-            (lmState>0 || clientState>0) ? "请先退出机台再修改。" : "窗口尺寸只在下次启动时更改。",51,199,490,25,13,Muted);
-        board.Line(g,51,286,555,286,Edge);
-        board.TextAt(g,"输入设备",51,300,210,31,17,White,true);
-        board.TextAt(g,"保留键位和手柄映射",276,301,279,28,13,Muted,false,2);
-        board.Line(g,51,401,555,401,Edge);
+        board.TextAt(g,"游戏窗口大小",51,163,235,30,17,White,true);
+        board.TextAt(g,"渲染设置  " + (profile?.Resolution.ToUpperInvariant() ?? "—") + "  ·  只读",
+            286,164,270,30,13,Muted,false,2);
+        string current = !ProfileReady ? "请先在联机页准备好客户端。" :
+            client==null ? "按画面像素选择，超出桌面时按 16:9 等比缩小。" :
+            sizing?.Frame==null ? "请等待窗口稳定，保持正常窗口模式后再应用。" :
+            "当前 " + WindowSizer.Label(sizing.Frame.Client) + "   ·   请在标题画面调整，超出桌面会等比缩小。";
+        board.TextAt(g,current,51,190,506,25,13,Muted);
+        board.Line(g,51,316,555,316,Edge);
+        board.TextAt(g,"输入设备",51,323,205,31,17,White,true);
+        board.TextAt(g,clientState>0 || lmState>0 ? "请先退出机台再改输入设置" : "保留键位和手柄映射",
+            257,324,298,28,13,Muted,false,2);
+        board.Line(g,51,418,555,418,Edge);
         board.TextAt(g,"关闭游戏窗口后",51,424,343,31,17,White,true);
         board.TextAt(g,"给游戏留出保存时间，再检查本轮进程。",51,457,363,26,13,Muted);
         board.TextAt(g,"最小化不会触发清理。此开关仅本次有效。",51,482,363,26,13,Muted);
         board.Box(g,598,154,322,381,Card,Edge);
-        board.TextAt(g,Peer ? "P1 键位" : "P2 键位",624,172,250,31,18,White,true);
+        board.TextAt(g,Peer ? "P1 键位" : "P2 键位",624,163,130,30,17,White,true);
+        board.TextAt(g,PreviewMode ? "模拟数据" : "读取本机配置",750,164,144,29,13,Muted,false,2);
         string[] labels={"投币","刷卡","确认 / 射击","开始","机台设置","退出"};
         string[] keys={"Coin","Card","A","Start","Test","Kill"};
-        for (int n=0;n<keys.Length;n++) Pair(g,labels[n],profile?.Key(keys[n]) ?? "—",225+n*37,White);
-        board.Line(g,624,459,894,459,Edge);
-        board.TextAt(g,PreviewMode ? "示例键位 · 没有读取本机配置" : "按键从本机配置读取",624,476,270,30,13,Muted);
+        for (int n=0;n<keys.Length;n++) Pair(g,labels[n],profile?.Key(keys[n]) ?? "—",202+n*33,White);
+        board.Line(g,624,401,894,401,Edge);
+        board.TextAt(g,"下次启动",624,421,131,32,17,White,true);
+        board.TextAt(g,automaticWindow ? "启动器会在窗口稳定后调整一次。" :
+            selectedWindow==WindowPreset.Original ? "按游戏自己的窗口大小启动。" : "记住尺寸，等你手动应用。",624,466,270,25,13,Muted);
+        board.TextAt(g,"调整后可以继续手动移动窗口。",624,491,270,25,13,Muted);
     }
 
     void HelpPanel(Graphics g)

@@ -44,6 +44,7 @@ internal sealed partial class Desktop
         clientState = lmState = serviceState = 0;
         peerAccess = false;
         demo.Reset(key);
+        SelectWindow(WindowPreference.Default);
         autoClose = true;
         vpn = demo.NetworkReady();
         ReloadSettings();

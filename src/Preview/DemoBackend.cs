@@ -2,6 +2,7 @@
 #error Do not include Preview sources in a connected build.
 #endif
 using System;
+using System.Drawing;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -14,6 +15,21 @@ internal sealed class DemoCabinet : ICabinet
     public bool Exact { get; }
     public bool Reaped { get; private set; }
     public string State { get; }
+    internal bool Minimized, IgnoreResize;
+    internal int Placements { get; private set; }
+    internal WindowFrame Frame = new WindowFrame(new IntPtr(1), new Rectangle(80,80,1944,1138),
+        new Rectangle(0,0,3840,2088), new Size(1920,1080));
+    public WindowFrame Measure() => !Exact || Exited || Minimized ? null : Frame;
+    public bool TryPlace(WindowFrame observed, Rectangle target)
+    {
+        if (!observed.Same(Measure()) || !Frame.Work.Contains(target)) return false;
+        Placements++;
+        if (!IgnoreResize)
+            Frame = new WindowFrame(Frame.Handle,target,Frame.Work,
+                new Size(target.Width-(Frame.Outer.Width-Frame.Client.Width),
+                         target.Height-(Frame.Outer.Height-Frame.Client.Height)));
+        return true;
+    }
     internal DemoCabinet(bool monitor, bool warning = false)
     {
         State = monitor ? "模拟演示中" : warning ? "模拟等待心跳" : "模拟对战进行中";
@@ -33,8 +49,11 @@ internal sealed class DemoBackend : ILauncherBackend
     public bool NetworkReady() => Connected;
     public bool CabinetBusy(string cabinet) => false;
     public Settings LoadSettings() => options;
+    internal int InputSaves { get; private set; }
     public void SaveSettings(string resolution, bool? controller)
     {
+        Settings.Assert(resolution==null && controller.HasValue, "窗口大小不应写入游戏设置。");
+        InputSaves++;
         settingsData = Settings.Edited(settingsData, Peer, resolution, controller);
         options = Settings.Validate(settingsData, Peer);
     }
@@ -48,6 +67,7 @@ internal sealed class DemoBackend : ILauncherBackend
         Connected = !fresh;
         Client = live ? new DemoCabinet(false, scene == Keys.F7) : null;
         settingsData = DemoSettings.Create(Peer);
+        InputSaves = 0;
         options = Settings.Validate(settingsData, Peer);
 #if PEER
         Installed = !fresh;
