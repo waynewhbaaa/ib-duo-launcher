@@ -109,7 +109,7 @@ internal sealed partial class Settings
             {"config.DisableSocketHook","False"}, {"display.FramerateLimit","True"} })
             Assert(Ci.Equals(s.Get(pair.Key), pair.Value), "请核对配置项 " + pair.Key + "。");
         Assert(s.Get("config.IpAddress").Length == 0, "远程版不使用本机双开的临时地址。");
-        Assert(Choices(peer).Contains(s.Resolution, Ci), "不支持当前窗口分辨率。");
+        Assert(Choices(peer).Contains(s.Resolution, Ci), "当前渲染设置不在支持范围内。");
         if (!peer) Assert(s.Get("config.Server") == "127.0.0.1:28134", "P2 卡服地址不正确。");
         else Assert(Regex.IsMatch(s.Get("config.Server"), @"^26(?:\.[0-9]{1,3}){3}:2813[04]$") &&
                     s.ServerHost.Split('.').All(n => Int32.Parse(n) < 256), "请选择能连接原主机的远程 P1。");
@@ -128,8 +128,13 @@ internal sealed partial class Settings
     {
         var s = Validate(data, peer);
         Assert(s.Get("config.Server").EndsWith(":28134", StringComparison.Ordinal), "只允许设置新联机版。");
-        Assert(Choices(peer).Contains(resolution, Ci), "分辨率无效。");
-        if (!Ci.Equals(s.Resolution, resolution)) s.Set("display.Resolution", resolution);
+        // The input editor passes null. Keep the resolution from the fresh file,
+        // even if it changed since the settings page was opened.
+        if (resolution != null)
+        {
+            Assert(Choices(peer).Contains(resolution, Ci), "分辨率无效。");
+            if (!Ci.Equals(s.Resolution, resolution)) s.Set("display.Resolution", resolution);
+        }
         if (pad.HasValue && s.Pad != pad.Value)
         {
             Assert(Ci.Equals(s.Get("keyboard.Enabled"), "true"), "当前配置需要保留至少一种输入方式。");
@@ -177,5 +182,81 @@ internal sealed partial class Settings
             n.OperationalStatus == OperationalStatus.Up && n.GetIPProperties().UnicastAddresses.Any(
             a => a.Address.AddressFamily == AddressFamily.InterNetwork && a.Address.GetAddressBytes()[0] == 26 &&
             (host == null || a.Address.ToString() == host)));
+    }
+}
+
+// Client pixels, independent of the renderer, the desktop scale and the window frame.
+internal sealed class WindowPreset
+{
+    internal readonly string Key, Label;
+    internal readonly int Width;
+    WindowPreset(string key, string label, int width) { Key=key; Label=label; Width=width; }
+    WindowPreset(int width) : this(width.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        width + " × " + width/16*9, width) { }
+    internal static readonly WindowPreset Original = new WindowPreset("original","原始大小",0);
+    internal static readonly WindowPreset Fit = new WindowPreset("fit","适应桌面",0);
+    internal static readonly WindowPreset[] All = {
+        Original, Fit, new WindowPreset(1280), new WindowPreset(1600),
+        new WindowPreset(1920), new WindowPreset(2560), new WindowPreset(3200), new WindowPreset(3840)
+    };
+}
+
+// One small preference per Windows user and role. No paths, handles or game data.
+internal sealed class WindowPreference
+{
+    internal static readonly WindowPreference Default = new WindowPreference(WindowPreset.Original, false);
+    internal readonly WindowPreset Preset;
+    internal readonly bool Automatic;
+    internal WindowPreference(WindowPreset preset, bool automatic)
+    {
+        Preset = preset ?? throw new ArgumentNullException(nameof(preset));
+        Automatic = automatic && preset != WindowPreset.Original;
+    }
+    internal string Encode() => Preset.Key + (Automatic ? " auto" : " manual");
+    internal static WindowPreference Parse(string value)
+    {
+        var fields = value.Split(' ');
+        if (fields.Length!=2 || (fields[1]!="auto" && fields[1]!="manual")) return Default;
+        var preset = WindowPreset.All.FirstOrDefault(p=>p.Key==fields[0]);
+        if (preset==null || preset==WindowPreset.Original) return Default;
+        return new WindowPreference(preset, fields[1]=="auto");
+    }
+
+    static string FileName(string folder, bool peer) => Path.Combine(folder, peer ? "P1.window" : "P2.window");
+    internal static WindowPreference Read(string folder, bool peer)
+    {
+        string file = FileName(folder, peer);
+        if (!File.Exists(file)) return Default;
+        Settings.Plain(file);
+        using var stream = File.OpenRead(file);
+        if (stream.Length > 32) return Default;
+        using var reader = new StreamReader(stream, Encoding.ASCII, false);
+        return Parse(reader.ReadToEnd());
+    }
+    internal void Write(string folder, bool peer)
+    {
+        string file = FileName(folder, peer);
+        if (!Directory.Exists(folder))
+        {
+            Settings.Plain(Path.GetDirectoryName(folder));
+            Directory.CreateDirectory(folder);
+        }
+        Settings.Plain(folder);
+        string temp = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".tmp");
+        bool created = false;
+        try
+        {
+            using (var f = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                created = true;
+                byte[] content = Encoding.ASCII.GetBytes(Encode());
+                f.Write(content, 0, content.Length);
+                f.Flush(true);
+            }
+            if (File.Exists(file)) { Settings.Plain(file); File.Replace(temp, file, null); }
+            else File.Move(temp, file);
+            created = false;
+        }
+        finally { if (created) File.Delete(temp); }
     }
 }
