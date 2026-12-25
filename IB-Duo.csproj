@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Configurations>Debug;Release;Player;Host</Configurations>
+    <AssemblyName>IB-Duo-Preview-$(Configuration)</AssemblyName>
+    <DefineConstants>$(DefineConstants);PREVIEW</DefineConstants>
+    <DefineConstants Condition="'$(Configuration)' == 'Player'">$(DefineConstants);PEER</DefineConstants>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <RootNamespace>IbdLauncher</RootNamespace>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RestoreSources>$(MSBuildThisFileDirectory)</RestoreSources>
+    <PathMap>$(MSBuildProjectDirectory)=/_/launcher</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/UI/Style.cs;src/UI/Desktop.cs" />
+    <Compile Include="src/Launcher/Backend.cs;src/Launcher/Program.cs;src/Launcher/Actions.cs;src/Launcher/Settings.cs" />
+    <Compile Include="src/Preview/DemoBackend.cs;src/Preview/Scenes.cs;tests/Checks.cs" />
+    <Compile Include="src/UI/EventView.cs;src/Launcher/Journal.cs;src/Preview/DemoFeed.cs"
+             Condition="'$(Configuration)' != 'Player'" />
+    <!-- Compile the real window tracker in a separate check, never in a runnable preview. -->
+    <Compile Include="src/Launcher/Session.cs" Condition="'$(CheckSession)' == 'true'" />
+  </ItemGroup>
+</Project>
